@@ -10,42 +10,26 @@ interface Option {
     lightColor: string;
     soundFile: string;
 }
-// Define types for Bluetooth objects
-interface BluetoothDevice extends EventTarget {
-    gatt?: BluetoothRemoteGATTServer;
+// Minimal Web Serial types we use
+interface SerialPort {
+    open(options: { baudRate: number }): Promise<void>;
+    close(): Promise<void>;
+    readable: ReadableStream<Uint8Array> | null;
+    writable: WritableStream<Uint8Array> | null;
 }
 declare global {
     interface Navigator {
-        bluetooth: {
-            requestDevice(options: {
-                filters: Array<{ name?: string }>;
-                optionalServices?: string[];
-            }): Promise<BluetoothDevice>;
+        serial?: {
+            requestPort(options?: { filters?: Array<Record<string, unknown>> }): Promise<SerialPort>;
+            getPorts(): Promise<SerialPort[]>;
         };
     }
-}
-interface BluetoothRemoteGATTServer {
-    connect(): Promise<BluetoothRemoteGATTServer>;
-    disconnect(): void;
-    connected: boolean;
-    getPrimaryService(service: string): Promise<BluetoothRemoteGATTService>;
-}
-
-interface BluetoothRemoteGATTService {
-    getCharacteristic(characteristic: string): Promise<BluetoothRemoteGATTCharacteristic>;
-}
-
-interface BluetoothRemoteGATTCharacteristic extends EventTarget {
-    startNotifications(): Promise<void>;
-    stopNotifications(): Promise<void>;
-    readValue(): Promise<DataView>;
-    value?: DataView;
 }
 const CommunicationInterface: React.FC = () => {
     const [isDarkMode, setIsDarkMode] = useState(true);
     const [isConnected, setIsConnected] = useState(false);
     const [selectedOption, setSelectedOption] = useState<string | null>(null);
-    const [device, setDevice] = useState<BluetoothDevice | null>(null);
+    const [device, setDevice] = useState<SerialPort | null>(null);
     const [activeSelection, setActiveSelection] = useState<string | null>(null);
     const [currentMenuIndex, setCurrentMenuIndex] = useState(0);
     const [menuActive, setMenuActive] = useState(false);
@@ -113,46 +97,31 @@ const CommunicationInterface: React.FC = () => {
             console.log('Audio creation failed:', error);
         }
     }, []);
-    const handleNotifications = useCallback((event: Event) => {
-        const target = event.target as BluetoothRemoteGATTCharacteristic;
-        const value = target.value;
-        if (!value) return;
-
-        // Convert DataView to Uint8Array
-        const data = new Uint8Array(value.buffer);
-
-        // Handle different notification types based on your ESP32 code
+    const processIncomingData = useCallback((data: Uint8Array) => {
+        if (data.length === 0) return;
         if (data.length === 1) {
-            // Menu state change (0 = off, 127 = timeout)
             if (data[0] === 0) {
-                // Menu activated
                 setMenuActive(true);
-                setCurrentMenuIndex(1); // Start with first option
+                setCurrentMenuIndex(1);
                 setActiveSelection(null);
             } else if (data[0] === 127) {
-                // Menu timed out
                 setMenuActive(false);
                 setCurrentMenuIndex(0);
                 setActiveSelection(null);
             }
         } else if (data.length === 2) {
-            // Menu selection change
             if (data[0] === 'S'.charCodeAt(0)) {
-                // 'S' for selection change
                 const newIndex = data[1];
                 setMenuActive(true);
                 setCurrentMenuIndex(newIndex);
-                setActiveSelection(null); // Clear active selection when navigating
-                // Play navigation tone with pitch based on position
+                setActiveSelection(null);
             } else if (data[0] === 'A'.charCodeAt(0)) {
-                // 'A' for activation/selection
                 const selectedIndex = data[1];
                 if (selectedIndex > 0 && selectedIndex <= options.length) {
                     const optionId = options[selectedIndex - 1].id;
                     setSelectedOption(optionId);
-                    setActiveSelection(optionId); // Set as active selection
-                    playSound(options[selectedIndex - 1].soundFile); // Play the full sound file
-                    // Reset after sound plays (optional)
+                    setActiveSelection(optionId);
+                    playSound(options[selectedIndex - 1].soundFile);
                     setTimeout(() => {
                         setActiveSelection(null);
                     }, 3000);
@@ -176,49 +145,104 @@ const CommunicationInterface: React.FC = () => {
 
     const [isConnecting, setIsConnecting] = useState(false);
     const [connectionError, setConnectionError] = useState<string | null>(null);
-    const connectedDeviceRef = useRef<BluetoothDevice | null>(null);
+    const connectedDeviceRef = useRef<SerialPort | null>(null);
+    const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
+    const readLoopActiveRef = useRef<boolean>(false);
+    const currentMenuIndexRef = useRef<number>(0);
+    const menuActiveRef = useRef<boolean>(false);
 
-    // Then modify your connection handling code
+    useEffect(() => {
+        currentMenuIndexRef.current = currentMenuIndex;
+    }, [currentMenuIndex]);
+
+    useEffect(() => {
+        menuActiveRef.current = menuActive;
+    }, [menuActive]);
+
+    // Connect to Arduino via Web Serial
     const connectToDevice = useCallback(async () => {
         try {
             setIsConnecting(true);
             setConnectionError(null);
-
-            if (!navigator.bluetooth || !navigator.bluetooth.requestDevice) {
-                throw new Error('Web Bluetooth not supported');
+            if (!navigator.serial || !navigator.serial.requestPort) {
+                throw new Error('Web Serial not supported in this browser');
             }
 
-            console.log('Requesting Bluetooth Device...');
-            const device = await navigator.bluetooth.requestDevice({
-                filters: [{ name: 'ESP32C6_EEG' }],
-                optionalServices: ['6910123a-eb0d-4c35-9a60-bebe1dcb549d']
-            }) as BluetoothDevice;
+            console.log('Requesting Serial Port...');
+            const port = await navigator.serial.requestPort();
+            await port.open({ baudRate: 115200 });
 
-            connectedDeviceRef.current = device;
+            connectedDeviceRef.current = port;
 
-            if (!device.gatt) {
-                throw new Error('Bluetooth device does not support GATT');
+            if (!port.readable) {
+                throw new Error('Serial port is not readable');
             }
 
-            device.addEventListener('gattserverdisconnected', handleDisconnection);
+            const reader = port.readable.getReader();
+            readerRef.current = reader;
+            readLoopActiveRef.current = true;
 
-            console.log('Connecting to GATT Server...');
-            const server = await device.gatt.connect();
+            const decoder = new TextDecoder();
+            let buffer = '';
 
-            console.log('Getting Service...');
-            const service = await server.getPrimaryService('6910123a-eb0d-4c35-9a60-bebe1dcb549d');
+            const readLoop = async () => {
+                try {
+                    while (readLoopActiveRef.current) {
+                        const { value, done } = await reader.read();
+                        if (done) break;
+                        if (value) {
+                            buffer += decoder.decode(value, { stream: true });
+                            let idx;
+                            while ((idx = buffer.indexOf('\n')) !== -1) {
+                                const line = buffer.slice(0, idx).trim();
+                                buffer = buffer.slice(idx + 1);
+                                if (!line) continue;
+                                if (line === '0' || line === '127') {
+                                    const arr = new Uint8Array([Number(line)]);
+                                    processIncomingData(arr);
+                                } else if (line === '2') {
+                                    // Next option
+                                    setMenuActive(true);
+                                    setCurrentMenuIndex(prev => {
+                                        const base = prev <= 0 ? 0 : prev;
+                                        const next = ((base) % options.length) + 1;
+                                        return next;
+                                    });
+                                    setActiveSelection(null);
+                                    playSound('select.mp3');
+                                } else if (line === '3') {
+                                    // Select current option
+                                    setMenuActive(true);
+                                    const idxNow = currentMenuIndexRef.current > 0 ? currentMenuIndexRef.current : 1;
+                                    if (idxNow > 0 && idxNow <= options.length) {
+                                        const optionId = options[idxNow - 1].id;
+                                        setSelectedOption(optionId);
+                                        setActiveSelection(optionId);
+                                        playSound(options[idxNow - 1].soundFile);
+                                        setTimeout(() => {
+                                            setActiveSelection(null);
+                                        }, 3000);
+                                    }
+                                } else if (/^[SA],[0-9]+$/i.test(line)) {
+                                    const [cmd, num] = line.split(',');
+                                    const code = cmd.toUpperCase() === 'S' ? 'S'.charCodeAt(0) : 'A'.charCodeAt(0);
+                                    const arr = new Uint8Array([code, Number(num)]);
+                                    processIncomingData(arr);
+                                }
+                            }
+                        }
+                    }
+                } catch (e) {
+                    console.error('Serial read error:', e);
+                }
+            };
+            void readLoop();
 
-            console.log('Getting Characteristic...');
-            const characteristic = await service.getCharacteristic('5f4f1107-7fc1-43b2-a540-0aa1a9f1ce78');
-
-            await characteristic.startNotifications();
-            characteristic.addEventListener('characteristicvaluechanged', handleNotifications);
-
-            setDevice(device);
+            setDevice(port);
             setIsConnected(true);
             setIsConnecting(false);
 
-            console.log('Successfully connected');
+            console.log('Serial connected');
             return true;
         } catch (error) {
             console.error('Connection failed:', error);
@@ -227,43 +251,22 @@ const CommunicationInterface: React.FC = () => {
             setConnectionError(error instanceof Error ? error.message : 'Connection failed');
             return false;
         }
-    }, [handleNotifications]);
-    // Simplified disconnection handler - no reconnection attempts
-    const handleDisconnection = useCallback(() => {
-        console.log('Device disconnected');
-        setIsConnected(false);
-        setMenuActive(false);
-        setCurrentMenuIndex(0);
-        // No reconnection logic here
-    }, [setIsConnected, setMenuActive, setCurrentMenuIndex]);
+    }, [processIncomingData]);
 
-    // Disconnect function remains similar but without reconnection concerns
+    // Disconnect function for Web Serial
     const disconnectDevice = useCallback(async () => {
         try {
             if (!connectedDeviceRef.current) {
                 console.log("No connected device to disconnect.");
                 return;
             }
-
-            const server = connectedDeviceRef.current.gatt;
-            if (!server) {
-                return;
-            }
-
-            if (!server.connected) {
-                connectedDeviceRef.current = null;
-                setIsConnected(false);
-                return;
-            }
-
-            // Add await to these asynchronous operations
-            const service = await server.getPrimaryService("6910123a-eb0d-4c35-9a60-bebe1dcb549d");
-            const dataChar = await service.getCharacteristic("5f4f1107-7fc1-43b2-a540-0aa1a9f1ce78");
-
-            await dataChar.stopNotifications();
-            dataChar.removeEventListener("characteristicvaluechanged", handleNotifications);
-
-            server.disconnect();
+            readLoopActiveRef.current = false;
+            try {
+                await readerRef.current?.cancel();
+            } catch {}
+            try {
+                await connectedDeviceRef.current.close();
+            } catch {}
         } catch (error) {
             console.error("Error during disconnection:", error);
         } finally {
@@ -273,7 +276,7 @@ const CommunicationInterface: React.FC = () => {
             setMenuActive(false);
             setCurrentMenuIndex(0);
         }
-    }, [handleNotifications]);
+    }, []);
     const toggleConnection = async () => {
         if (isConnected) {
             disconnectDevice();
